@@ -54,6 +54,7 @@ FEATURES_HERBOUW_DAGEN = 9   # doeluren van D+2..D+7 worden tot 8 dagen na D bek
 KALIBRATIE_HISTORIE_DAGEN = 120   # zoveel voorspelmomenten terug wordt de kalibratie elke run doorgerekend (besluit 51)
 INHAAL_MINUTEN_NA_PUBLICATIE = 15   # een inhaalrun krijgt als tijdstip: publicatiemoment van die dag plus een kwartier
 TERUGVAL_MAX_DAGEN = 7   # zo ver terug vult de terugvalbron hoogstens aan; oudere gaten blijven werk voor de hoofdbron
+WEER_MAX_OUD_UREN = 48   # zo oud mag de bewaarde weersverwachting zijn om er een hoofdrun mee te draaien (besluit 86)
 ENERGYZERO_WACHT_UREN = 2   # zo lang na het publicatiemoment wacht het laatste redmiddel op de andere bronnen
 
 
@@ -196,10 +197,12 @@ def kies_type(cfg: Config, origin: date) -> str:
 
 
 def middag_beslissing(cfg: Config, origin: date, vandaag: date) -> str:
-    """Rooster rond de day-ahead publicatie (besluit 54): de hoofdrun draait alleen in de eerste poging waarin de prijzen
-    voor morgen binnen zijn (voorspelmoment = vandaag) en er voor dat moment nog geen hoofdrun is. Anders: overgeslagen."""
-    if origin < vandaag:
-        return "overgeslagen"
+    """Rooster rond de day-ahead publicatie (besluit 54): de hoofdrun draait in de eerste poging waarin er voor het
+    voorspelmoment nog geen hoofdrun is. Anders: overgeslagen.
+
+    Het voorspelmoment mag gisteren zijn (besluit 86): GitHub start geplande runs soms uren te laat, dus een
+    middagpoging kan na middernacht draaien, en een hoofdrun kan mislukt zijn. Dan haalt deze poging hem alsnog in.
+    Bestaat de hoofdrun van gisteren al, dan zijn de prijzen voor morgen nog niet binnen en valt er niets te doen."""
     return "hoofd" if kies_type(cfg, origin) == "hoofd" else "overgeslagen"
 
 
@@ -361,7 +364,11 @@ def _bereid_hoofdrun_voor(cfg: Config, prijzen: pd.DataFrame, origin: date, fetc
     """Alles wat alleen de hoofdrun doet: historisch weer ophalen, datasets en features bijwerken, gemiste dagen
     inhalen en het model hertrainen als dat nodig is. Geeft het model en de ingehaalde voorspelmomenten terug."""
     if fetch:
-        open_meteo.update_previous_runs(cfg)
+        try:
+            open_meteo.update_previous_runs(cfg)
+        except BronNietBereikbaar as fout:
+            # verder met het weer dat er al is: de laatste dagen krijgen hun features bij de volgende run (besluit 86)
+            log.warning("historisch weer niet bij te werken: %s; verder met wat er is", fout)
     dataset.bouw_basis(cfg, prijzen)
     weer = dataset.bouw_weer(cfg)
     if weer is None:
@@ -391,6 +398,21 @@ def _stel_run_samen(cfg: Config, bundel: dict, prijzen: pd.DataFrame, origin: da
     alles["weer_uitgegeven_utc"] = weer_uitgegeven
     alles["horizon_uren_run"] = (pd.DatetimeIndex(alles["time_utc"]) - nu) / pd.Timedelta(hours=1)
     return alles
+
+
+def oudste_bewaarde_verwachting(cfg: Config) -> pd.Timestamp | None:
+    """Uitgiftemoment van de bewaarde weersverwachting: per punt de laatste, en daarvan de oudste. None als er voor
+    een punt nog niets bewaard is."""
+    momenten = []
+    for punt in cfg.weerpunten:
+        pad = open_meteo.forecast_bestand(cfg.raw_dir, punt.naam)
+        if not pad.exists():
+            return None
+        uitgegeven = pd.to_datetime(pd.read_parquet(pad, columns=["uitgegeven_utc"])["uitgegeven_utc"], utc=True)
+        if uitgegeven.empty:
+            return None
+        momenten.append(uitgegeven.max())
+    return min(momenten) if momenten else None
 
 
 def haal_weer_op(cfg: Config, rondes: int = 1, wacht_minuten: float = 20.0, slaap=time.sleep) -> bool:
@@ -443,23 +465,33 @@ def run(cfg: Config, run_type: str = "auto", nu: pd.Timestamp | None = None, fet
         bundel, ingehaald = laad_model(cfg), []
         if bundel is None:
             raise RuntimeError("geen getraind model; draai eerst een hoofdrun (`epv daily --type hoofd`)")
-    # Ook de hoofdrun wacht in rondes: anders gaat bij een haperende weerbron het werk van de hele run verloren
-    # (features, trainen) en moet de volgende geplande poging alles opnieuw doen (besluit 78).
-    if fetch and not haal_weer_op(cfg, weer_rondes, weer_wacht_minuten):
-        reden = "weerbron niet bereikbaar"
-        if run_type != "verversing":
-            # een hoofdrun zonder weer is een fout: dan mist de site de prijzen voor morgen
-            raise BronNietBereikbaar(f"{reden}: de hoofdrun kan niet zonder de actuele weersverwachting")
-        # een verversing zonder nieuw weer voegt niets toe: overslaan zonder fout, wel in het logboek
-        archive.log_run(cfg, nu, run_type, origin, time.time() - t0, "geen_weer", reden)
-        return {"run_type": "overgeslagen", "origin": origin, "archief": None, "json": None, "ingehaald": [],
-                "duur_s": time.time() - t0, "model_getraind": None, "reden": reden}
+    # De hoofdrun brengt de nieuwe prijzen naar de site en mag daarom niet stranden op de weerbron (besluit 86).
+    # Is er een bewaarde verwachting van hoogstens twee dagen oud, dan doet hij één ronde en rekent anders daarmee;
+    # een latere verversing haalt het nieuwe weer op. Zonder bruikbare verwachting wacht hij in rondes (besluit 78).
+    weer_melding = ""
+    if fetch:
+        bewaard = oudste_bewaarde_verwachting(cfg)
+        bruikbaar = bewaard is not None and (nu - bewaard) <= pd.Timedelta(hours=WEER_MAX_OUD_UREN)
+        terugval = run_type == "hoofd" and bruikbaar
+        if not haal_weer_op(cfg, 1 if terugval else weer_rondes, weer_wacht_minuten):
+            reden = "weerbron niet bereikbaar"
+            if run_type == "verversing":
+                # een verversing zonder nieuw weer voegt niets toe: overslaan zonder fout, wel in het logboek
+                archive.log_run(cfg, nu, run_type, origin, time.time() - t0, "geen_weer", reden)
+                return {"run_type": "overgeslagen", "origin": origin, "archief": None, "json": None, "ingehaald": [],
+                        "duur_s": time.time() - t0, "model_getraind": None, "reden": reden}
+            if not terugval:
+                # geen verwachting, of een van meer dan twee dagen oud: daar valt niet mee te voorspellen
+                raise BronNietBereikbaar(f"{reden} en geen bruikbare bewaarde weersverwachting: de hoofdrun kan niet verder")
+            weer_melding = f"{reden}: gerekend met de weersverwachting van {bewaard:%Y-%m-%d %H:%M} UTC"
+            log.warning(weer_melding)
 
     alles = _stel_run_samen(cfg, bundel, prijzen, origin, nu, run_type)
     archief_pad = archive.schrijf_run(cfg, alles, nu, run_type)
     json_pad = site_export.schrijf_site(cfg, alles, prijzen, origin, nu, run_type, bundel)
     duur = time.time() - t0
-    archive.log_run(cfg, nu, run_type, origin, duur, "ok", f"{len(ingehaald)} ingehaald" if ingehaald else "")
+    melding = "; ".join(m for m in (f"{len(ingehaald)} ingehaald" if ingehaald else "", weer_melding) if m)
+    archive.log_run(cfg, nu, run_type, origin, duur, "ok", melding)
     log.info("run klaar in %.0f s: %s, %s", duur, archief_pad.name, json_pad)
     return {"run_type": run_type, "origin": origin, "archief": archief_pad, "json": json_pad, "ingehaald": ingehaald,
             "duur_s": duur, "model_getraind": bundel.get("origin")}

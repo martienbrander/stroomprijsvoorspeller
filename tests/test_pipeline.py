@@ -238,8 +238,12 @@ def test_forecast_json_dagsoort_en_feestdag(tmp_path):
 def test_middag_beslissing(tmp_path):
     cfg = maak_config(tmp_path)
     vandaag = date(2026, 11, 2)
-    # prijzen voor morgen nog niet binnen: voorspelmoment is gisteren -> overslaan
-    assert daily.middag_beslissing(cfg, vandaag - timedelta(days=1), vandaag) == "overgeslagen"
+    gisteren = vandaag - timedelta(days=1)
+    # voorspelmoment is gisteren en daar is nog geen hoofdrun van (mislukt, of GitHub startte te laat) -> alsnog doen
+    assert daily.middag_beslissing(cfg, gisteren, vandaag) == "hoofd"
+    archive.schrijf_run(cfg, _run_rijen(gisteren, "hoofd", "2026-11-01T12:25:00Z", 0, 3), pd.Timestamp("2026-11-01T12:25:00Z"), "hoofd")
+    # de hoofdrun van gisteren bestaat: de prijzen voor morgen zijn nog niet binnen -> overslaan
+    assert daily.middag_beslissing(cfg, gisteren, vandaag) == "overgeslagen"
     # prijzen binnen en nog geen hoofdrun -> hoofdrun
     assert daily.middag_beslissing(cfg, vandaag, vandaag) == "hoofd"
     archive.schrijf_run(cfg, _run_rijen(vandaag, "hoofd", "2026-11-02T12:25:00Z", 0, 3), pd.Timestamp("2026-11-02T12:25:00Z"), "hoofd")
@@ -553,3 +557,54 @@ def test_storing_of_onleesbaar_antwoord_van_entsoe(tmp_path, monkeypatch):
             daily.werk_prijzen_bij(cfg, RUIM_NA_PUBLICATIE)
         # ontbreekt er niets, dan is de fout geen reden om te stoppen
         assert daily.werk_prijzen_bij(cfg, VOOR_PUBLICATIE) == "entsoe"
+
+
+def _bewaar_verwachting(cfg, uitgegeven: str):
+    """Zet voor elk weerpunt een bewaarde verwachting met dit uitgiftemoment in data/raw."""
+    cfg.raw_dir.mkdir(parents=True, exist_ok=True)
+    for punt in cfg.weerpunten:
+        pd.DataFrame({"time_utc": [pd.Timestamp(uitgegeven)], "uitgegeven_utc": [pd.Timestamp(uitgegeven)]}).to_parquet(
+            daily.open_meteo.forecast_bestand(cfg.raw_dir, punt.naam), index=False)
+
+
+def test_oudste_bewaarde_verwachting(tmp_path):
+    cfg = maak_config(tmp_path)
+    assert daily.oudste_bewaarde_verwachting(cfg) is None   # nog niets bewaard
+    _bewaar_verwachting(cfg, "2026-12-08T06:03:00Z")
+    assert daily.oudste_bewaarde_verwachting(cfg) == pd.Timestamp("2026-12-08T06:03:00Z")
+    # een punt dat achterloopt bepaalt de leeftijd
+    eerste = cfg.weerpunten[0]
+    pd.DataFrame({"time_utc": [pd.Timestamp("2026-12-06T00:00:00Z")], "uitgegeven_utc": [pd.Timestamp("2026-12-06T00:00:00Z")]}
+                 ).to_parquet(daily.open_meteo.forecast_bestand(cfg.raw_dir, eerste.naam), index=False)
+    assert daily.oudste_bewaarde_verwachting(cfg) == pd.Timestamp("2026-12-06T00:00:00Z")
+
+
+@pytest.mark.parametrize("uitgegeven, verwacht", [
+    ("2026-12-08T06:03:00Z", "terugval"),   # ruim een dag oud: de hoofdrun rekent ermee
+    ("2026-12-06T06:03:00Z", "fout"),       # ouder dan twee dagen: niet bruikbaar
+    (None, "fout"),                         # niets bewaard
+])
+def test_hoofdrun_zonder_weerbron(tmp_path, monkeypatch, uitgegeven, verwacht):
+    from stroomprijsvoorspeller.sources.http import BronNietBereikbaar
+
+    cfg = maak_config(tmp_path)
+    nu = pd.Timestamp("2026-12-09T10:00:00Z")
+    if uitgegeven:
+        _bewaar_verwachting(cfg, uitgegeven)
+    rondes = []
+    monkeypatch.setattr(daily, "werk_prijzen_bij", lambda *_a, **_k: "")
+    monkeypatch.setattr(daily.dataset, "bouw_prijzen", lambda _cfg: _prijzen(date(2026, 12, 9)))
+    monkeypatch.setattr(daily, "_bereid_hoofdrun_voor", lambda *_a, **_k: ({"origin": date(2026, 12, 8)}, []))
+    monkeypatch.setattr(daily, "haal_weer_op", lambda _cfg, r, _w: rondes.append(r) or False)
+    monkeypatch.setattr(daily, "_stel_run_samen", lambda *_a, **_k: pd.DataFrame({"x": [1]}))
+    monkeypatch.setattr(daily.archive, "schrijf_run", lambda *_a, **_k: tmp_path / "run.parquet")
+    monkeypatch.setattr(daily.site_export, "schrijf_site", lambda *_a, **_k: tmp_path / "forecast.json")
+    if verwacht == "fout":
+        with pytest.raises(BronNietBereikbaar):
+            daily.run(cfg, run_type="hoofd", nu=nu, weer_rondes=3)
+        assert rondes == [3]   # zonder terugval wacht de hoofdrun in rondes
+        return
+    uit = daily.run(cfg, run_type="hoofd", nu=nu, weer_rondes=3)
+    assert uit["run_type"] == "hoofd" and rondes == [1]   # met terugval een ronde, dan door
+    log = pd.read_csv(archive.runs_dir(cfg) / archive.LOGBESTAND)
+    assert log.iloc[-1]["status"] == "ok" and "2026-12-08 06:03 UTC" in log.iloc[-1]["melding"]
